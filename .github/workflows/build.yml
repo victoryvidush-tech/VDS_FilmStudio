@@ -8,8 +8,13 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Unzip project
-        run: unzip -q FilmStudio.zip
+        with:
+          fetch-depth: 0
+      - name: Unzip the newest project zip
+        run: |
+          newest=$(for z in FilmStudio*.zip; do echo "$(git log -1 --format=%ct -- "$z") $z"; done | sort -n | tail -1 | cut -d' ' -f2-)
+          echo "Using: $newest"
+          unzip -q "$newest"
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
