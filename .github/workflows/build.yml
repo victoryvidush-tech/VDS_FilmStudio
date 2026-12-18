@@ -1,30 +1,85 @@
-name: Build APK
+name: Build
+
 on:
-  workflow_dispatch:
   push:
-    branches: [main]
+    branches: [ main ]
+  workflow_dispatch:
+
 jobs:
   build:
     runs-on: ubuntu-latest
+    env:
+      HAS_UPLOAD_KEY: ${{ secrets.UPLOAD_KEYSTORE_BASE64 != '' }}
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-      - name: Unzip the newest project zip
+
+      # Works whether the repo holds the project files directly or only uploaded zip files.
+      - name: Find the project
         run: |
-          newest=$(for z in FilmStudio*.zip; do echo "$(git log -1 --format=%ct -- "$z") $z"; done | sort -n | tail -1 | cut -d' ' -f2-)
-          echo "Using: $newest"
-          unzip -q "$newest"
+          set -e
+          if [ -f settings.gradle.kts ]; then
+            SETTINGS="./settings.gradle.kts"
+          else
+            ZIP=""; BEST=0
+            while IFS= read -r -d '' f; do
+              t=$(git log -1 --format=%ct -- "$f")
+              if [ -n "$t" ] && [ "$t" -gt "$BEST" ]; then BEST=$t; ZIP="$f"; fi
+            done < <(find . -maxdepth 1 -name '*.zip' -print0)
+            if [ -n "$ZIP" ]; then
+              echo "Using the newest zip: $ZIP"
+              rm -rf _proj && mkdir _proj
+              unzip -q -o "$ZIP" -d _proj
+              SETTINGS=$(find _proj -name settings.gradle.kts | head -n 1)
+            else
+              SETTINGS=$(find . -maxdepth 2 -name settings.gradle.kts | head -n 1)
+            fi
+          fi
+          [ -n "$SETTINGS" ] || { echo "No settings.gradle.kts found"; exit 1; }
+          echo "PROJ=$(cd "$(dirname "$SETTINGS")" && pwd)" >> "$GITHUB_ENV"
+          echo "Project folder: $(dirname "$SETTINGS")"
+
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: 17
+
+      - name: Android SDK for API 36
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36" "build-tools;36.0.0" || true
+
       - uses: gradle/actions/setup-gradle@v4
         with:
-          gradle-version: 8.9
-      - name: Build
-        run: cd FilmStudio && gradle assembleDebug --no-daemon
-      - uses: actions/upload-artifact@v4
+          gradle-version: 8.13
+
+      - name: Build the test APK
+        working-directory: ${{ env.PROJ }}
+        run: gradle :app:assembleDebug --no-daemon --stacktrace
+
+      - name: Save the test APK
+        uses: actions/upload-artifact@v4
         with:
-          name: FilmStudio-debug-apk
-          path: FilmStudio/app/build/outputs/apk/debug/app-debug.apk
+          name: FilmStudio-test-apk
+          path: ${{ env.PROJ }}/app/build/outputs/apk/debug/*.apk
+
+      - name: Build the Play Store bundle (only when the upload key secrets are set)
+        if: env.HAS_UPLOAD_KEY == 'true'
+        working-directory: ${{ env.PROJ }}
+        env:
+          UPLOAD_STORE_PASSWORD: ${{ secrets.UPLOAD_STORE_PASSWORD }}
+          UPLOAD_KEY_ALIAS: ${{ secrets.UPLOAD_KEY_ALIAS }}
+          UPLOAD_KEY_PASSWORD: ${{ secrets.UPLOAD_KEY_PASSWORD }}
+        run: |
+          echo "${{ secrets.UPLOAD_KEYSTORE_BASE64 }}" | base64 -d > "$RUNNER_TEMP/upload.jks"
+          export UPLOAD_KEYSTORE_PATH="$RUNNER_TEMP/upload.jks"
+          gradle :app:bundleRelease --no-daemon --stacktrace
+
+      - name: Save the Play Store bundle
+        if: env.HAS_UPLOAD_KEY == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: FilmStudio-play-bundle
+          path: ${{ env.PROJ }}/app/build/outputs/bundle/release/*.aab
+          
